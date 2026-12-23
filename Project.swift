@@ -41,7 +41,7 @@ let project = Project(
             settings: .settings(base: [
                 "CODE_SIGN_IDENTITY": "-",
                 "ENABLE_HARDENED_RUNTIME": "YES",
-                "MARKETING_VERSION": "1.3.4"
+                "MARKETING_VERSION": "1.4.0"
             ])
         ),
         .target(
