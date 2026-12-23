@@ -23,6 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Keep overlay scrollers app-wide so AppKit never flashes legacy scrollers in the panel.
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         runningPeer = findRunningPeer()
 

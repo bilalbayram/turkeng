@@ -8,7 +8,10 @@ import PackageDescription
         // Customize the product types for specific package product
         // Default is .staticFramework
         // productTypes: ["Alamofire": .framework,]
-        productTypes: [:]
+        productTypes: [:],
+        // Raise dependencies' deployment targets so they build against the
+        // current macOS SDK (HotKey ships a 10.13 target the SDK rejects).
+        baseSettings: .settings(base: ["MACOSX_DEPLOYMENT_TARGET": "15.0"])
     )
 #endif
 

@@ -5,39 +5,45 @@ final class FloatingPanel: NSPanel {
     /// Returns `true` when ghost text was accepted, `false` if nothing to accept.
     var onAcceptGhostText: (() -> Bool)?
 
+    private static let caretColor = NSColor(Theme.Colors.textPrimary)
+
     init(contentRect: NSRect, content: NSView) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
-        level = .floating
+        isFloatingPanel = true
+        allowsToolTipsWhenApplicationIsInactive = true
+        acceptsMouseMovedEvents = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.modalPanel.rawValue + 1)
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
         backgroundColor = .clear
         isOpaque = false
         hasShadow = true
         isMovableByWindowBackground = false
+        animationBehavior = .documentWindow
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
 
-        let container = NSView(frame: contentRect)
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 12
-        container.layer?.masksToBounds = true
-        container.addSubview(content)
-
-        content.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: container.topAnchor),
-            content.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: container.trailingAnchor)
-        ])
-
-        contentView = container
+        // Host SwiftUI directly without a CALayer mask; SwiftUI's root clipShape
+        // owns the continuous corner silhouette and drives the native window shadow.
+        content.wantsLayer = true
+        contentView = content
     }
 
     override var canBecomeKey: Bool { true }
+    // Keep Liquid Glass rendered in its active appearance.
+    override var canBecomeMain: Bool { true }
+
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        guard super.makeFirstResponder(responder) else { return false }
+        (firstResponder as? NSTextView)?.insertionPointColor = Self.caretColor
+        return true
+    }
 
     override func cancelOperation(_ sender: Any?) {
         orderOut(nil)

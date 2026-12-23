@@ -1,7 +1,11 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 final class PanelController {
+    private let panelWidth: CGFloat = Theme.Size.panelWidth
+    private let minimumPanelHeight: CGFloat = Theme.Size.compactHeight
+
     private var panel: FloatingPanel?
     private let service: TranslationService
     private var clickMonitor: Any?
@@ -41,25 +45,30 @@ final class PanelController {
         let panel = ensurePanel()
         guard let screen = NSScreen.main else { return }
 
-        // Size the panel using SwiftUI intrinsic content size
-        let contentSize = panel.contentView?.fittingSize ?? NSSize(width: 680, height: 60)
-        let panelWidth: CGFloat = 680
-        let panelHeight = max(contentSize.height, 60)
+        // Flush first-mount layout off-screen before sizing so the panel opens cleanly.
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let contentSize = panel.contentView?.fittingSize ?? NSSize(width: panelWidth, height: minimumPanelHeight)
+        let panelHeight = max(contentSize.height, minimumPanelHeight)
 
-        // Center horizontally, position in upper third of screen
+        // Center horizontally; anchor top edge 18% below the visible screen top so it grows downward.
         let screenFrame = screen.visibleFrame
-        let panelOriginX = screenFrame.midX - panelWidth / 2
-        let panelOriginY = screenFrame.midY + screenFrame.height / 6
+        let panelOriginX = (screenFrame.midX - panelWidth / 2).rounded()
+        let topEdge = (screenFrame.maxY - screenFrame.height * Theme.Size.paletteTopMarginFraction).rounded()
+        let panelOriginY = topEdge - panelHeight
         panel.setFrame(
             NSRect(x: panelOriginX, y: panelOriginY, width: panelWidth, height: panelHeight),
             display: true
         )
+        panel.invalidateShadow()
 
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
         self.panel = panel
 
+        if let clickMonitor {
+            NSEvent.removeMonitor(clickMonitor)
+        }
         // Global monitor fires on mouse clicks outside our app's windows
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.hide()
@@ -79,24 +88,9 @@ final class PanelController {
 
         let panelView = TranslationPanelView(service: service)
         let hostingView = NSHostingView(rootView: panelView)
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
 
-        let visualEffect = NSVisualEffectView()
-        visualEffect.material = .hudWindow
-        visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .active
-        visualEffect.translatesAutoresizingMaskIntoConstraints = false
-
-        visualEffect.addSubview(hostingView)
-        NSLayoutConstraint.activate([
-            hostingView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
-            hostingView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor)
-        ])
-
-        let rect = NSRect(x: 0, y: 0, width: 680, height: 60)
-        let newPanel = FloatingPanel(contentRect: rect, content: visualEffect)
+        let rect = NSRect(x: 0, y: 0, width: panelWidth, height: minimumPanelHeight)
+        let newPanel = FloatingPanel(contentRect: rect, content: hostingView)
         newPanel.onAcceptGhostText = { [weak self] in
             self?.service.acceptGhostText() ?? false
         }
@@ -117,16 +111,25 @@ final class PanelController {
         guard let contentView = panel.contentView else { return }
 
         let fittingSize = contentView.fittingSize
-        let panelWidth: CGFloat = 680
-        let maxHeight: CGFloat = (NSScreen.main?.visibleFrame.height ?? 800) * 0.85
-        let newHeight = min(max(fittingSize.height, 60), maxHeight)
+        let maxHeight: CGFloat = (NSScreen.main?.visibleFrame.height ?? 800) * 0.78
+        let newHeight = min(max(fittingSize.height, minimumPanelHeight), maxHeight).rounded()
 
         let oldFrame = panel.frame
+        guard abs(newHeight - oldFrame.height) > 0.5 else { return }
+
         // Pin top edge: in AppKit y=0 is bottom, so adjust origin.y
         let topEdge = oldFrame.origin.y + oldFrame.size.height
         let newY = topEdge - newHeight
-
         let newFrame = NSRect(x: oldFrame.origin.x, y: newY, width: panelWidth, height: newHeight)
-        panel.animator().setFrame(newFrame, display: true)
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().setFrame(newFrame, display: true)
+        } completionHandler: { [weak panel] in
+            Task { @MainActor in
+                panel?.invalidateShadow()
+            }
+        }
     }
 }
