@@ -4,8 +4,13 @@ final class FloatingPanel: NSPanel {
 
     /// Returns `true` when ghost text was accepted, `false` if nothing to accept.
     var onAcceptGhostText: (() -> Bool)?
+    /// Routes Escape and cancel operations through the panel controller.
+    var onDismiss: (() -> Void)?
+    /// Opens Settings through SwiftUI's `openSettings` environment action.
+    var onOpenSettings: (() -> Void)?
 
     private static let caretColor = NSColor(Theme.Colors.textPrimary)
+    private static let activeModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     init(contentRect: NSRect, content: NSView) {
         super.init(
@@ -46,24 +51,38 @@ final class FloatingPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        orderOut(nil)
+        if let onDismiss {
+            onDismiss()
+        } else {
+            orderOut(nil)
+        }
     }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
+            let modifiers = event.modifierFlags.intersection(Self.activeModifiers)
+
             // ⌘, — open Settings
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "," {
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                return
+            if modifiers == .command, event.charactersIgnoringModifiers == "," {
+                if let onOpenSettings {
+                    onOpenSettings()
+                    return
+                }
+                if NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
+                    return
+                }
             }
-            // TAB — always accept ghost text if available
-            if event.keyCode == 48 {
+
+            // Unmodified TAB — accept ghost text if available
+            if modifiers.isEmpty, event.keyCode == 48 {
                 if onAcceptGhostText?() == true { return }
             }
-            // Right arrow — accept ghost text only when cursor is at end of text
-            if event.keyCode == 124 {
+
+            // Unmodified Right arrow — accept ghost text only with an empty selection at UTF-16 end
+            if modifiers.isEmpty, event.keyCode == 124 {
                 if let editor = firstResponder as? NSTextView,
-                   editor.selectedRange.location == editor.string.count,
+                   editor.selectedRange.length == 0,
+                   editor.selectedRange.location == editor.string.utf16.count,
                    onAcceptGhostText?() == true {
                     return
                 }

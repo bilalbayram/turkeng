@@ -84,11 +84,12 @@ struct MyMemoryBackend: TranslationBackend {
 
             results.append(
                 TranslationMatch(
-                    id: entry.id,
+                    id: "mymemory-\(targetLanguage.rawValue)-\(entry.id)-\(normalizedTranslation)",
                     translation: trimmedTranslation,
                     matchScore: entry.matchScore,
                     contextHint: partOfSpeech(for: trimmedTranslation, language: targetLanguage),
-                    isPrimary: false
+                    isPrimary: false,
+                    source: .myMemory
                 )
             )
         }
@@ -144,11 +145,18 @@ struct MyMemoryMatchEntry: Decodable {
         segment = try container.decodeIfPresent(String.self, forKey: .segment)
         translation = try container.decode(String.self, forKey: .translation)
 
+        let rawScore: Double
         if let matchValue = try? container.decode(Double.self, forKey: .match) {
-            matchScore = matchValue
+            rawScore = matchValue
         } else if let matchString = try? container.decode(String.self, forKey: .match),
                   let parsed = Double(matchString) {
-            matchScore = parsed
+            rawScore = parsed
+        } else {
+            rawScore = 0.0
+        }
+
+        if rawScore.isFinite {
+            matchScore = min(max(rawScore, 0.0), 1.0)
         } else {
             matchScore = 0.0
         }

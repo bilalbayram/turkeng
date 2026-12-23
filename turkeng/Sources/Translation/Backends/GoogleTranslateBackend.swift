@@ -49,7 +49,8 @@ struct GoogleTranslateBackend: TranslationBackend {
                 translation: translatedText,
                 matchScore: 1.0,
                 contextHint: partOfSpeech(for: translatedText, language: direction.targetNLLanguage),
-                isPrimary: false
+                isPrimary: false,
+                source: .google
             )
         ])
     }

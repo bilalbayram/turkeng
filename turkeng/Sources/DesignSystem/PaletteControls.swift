@@ -64,6 +64,7 @@ struct BarButton<Label: View>: View {
                 .background(shape.fill(fill))
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: Theme.Duration.hover), value: hovered)
     }
@@ -88,6 +89,7 @@ struct SettingsCircleButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: Theme.Duration.hover), value: hovered)
         .frosted(in: Circle())

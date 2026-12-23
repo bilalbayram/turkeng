@@ -164,4 +164,58 @@ struct TurkengTests {
         #expect(matches.map { $0.translation } == ["merhaba", "selam", "selamlar", "iyi günler", "merhabalar"])
     }
 
+    @Test
+    func myMemorySanitizesMalformedAndOutOfRangeMatchScores() throws {
+        let data = Data(
+            """
+            {
+              "responseData": { "translatedText": "merhaba" },
+              "matches": [
+                { "id": "nan-row", "segment": "hello", "translation": "merhaba", "match": "NaN" },
+                { "id": "inf-row", "segment": "hello", "translation": "selam", "match": "infinity" },
+                { "id": "huge-row", "segment": "hello", "translation": "selamlar", "match": "9999" },
+                { "id": "neg-row", "segment": "hello", "translation": "iyi gunler", "match": -0.5 }
+              ]
+            }
+            """.utf8
+        )
+
+        let matches = try MyMemoryBackend.matches(from: data, inputText: "hello", targetLanguage: .turkish)
+
+        #expect(matches.count == 4)
+        for match in matches {
+            #expect(match.matchScore.isFinite)
+            #expect(match.matchScore >= 0.0 && match.matchScore <= 1.0)
+        }
+        #expect(matches.first(where: { $0.translation == "selamlar" })?.matchScore == 1.0)
+        #expect(matches.first(where: { $0.translation == "merhaba" })?.matchScore == 0.0)
+        #expect(matches.first(where: { $0.translation == "selam" })?.matchScore == 0.0)
+        #expect(matches.first(where: { $0.translation == "iyi gunler" })?.matchScore == 0.0)
+    }
+
+    @Test
+    @MainActor
+    func myMemoryGeneratesUniqueIDsWhenAPIRepeatsZeroAndCopiesSelectedRow() throws {
+        let data = Data(
+            """
+            {
+              "responseData": { "translatedText": "selam" },
+              "matches": [
+                { "id": "0", "segment": "hello", "translation": "selam", "match": 0.99 },
+                { "id": "0", "segment": "hello", "translation": "merhaba", "match": 0.95 }
+              ]
+            }
+            """.utf8
+        )
+
+        let matches = try MyMemoryBackend.matches(from: data, inputText: "hello", targetLanguage: .turkish)
+        #expect(matches.count == 2)
+        #expect(Set(matches.map(\.id)).count == 2)
+
+        let service = makeService()
+        service.matches = matches
+        service.select(id: matches[1].id)
+        #expect(service.copySelected() == "merhaba")
+    }
+
 }

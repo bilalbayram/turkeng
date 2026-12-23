@@ -12,6 +12,10 @@ struct TranslationMode: RawRepresentable, CaseIterable, Identifiable, Equatable,
         serviceProvider == .google
     }
 
+    var usesAppleIntelligence: Bool {
+        serviceProvider == .appleIntelligence
+    }
+
     init?(rawValue: String) {
         guard let mode = Self.allCases.first(where: { $0.rawValue == rawValue }) else {
             return nil
@@ -39,6 +43,18 @@ struct TranslationMode: RawRepresentable, CaseIterable, Identifiable, Equatable,
         )
     }
 
+    static let appleWithIntelligence = Self(
+        rawValue: "appleAndIntelligence",
+        label: "Apple Translation + Apple Intelligence",
+        usesAppleTranslation: true,
+        serviceProvider: .appleIntelligence
+    )
+    static let appleIntelligenceOnly = Self(
+        rawValue: "appleIntelligenceOnly",
+        label: "Apple Intelligence only",
+        usesAppleTranslation: false,
+        serviceProvider: .appleIntelligence
+    )
     static let appleWithMyMemory = Self(
         rawValue: "appleAndMyMemory",
         label: "Apple Translation + MyMemory",
@@ -71,6 +87,8 @@ struct TranslationMode: RawRepresentable, CaseIterable, Identifiable, Equatable,
     )
 
     static let allCases: [TranslationMode] = [
+        .appleWithIntelligence,
+        .appleIntelligenceOnly,
         .appleWithMyMemory,
         .appleOnly,
         .myMemoryOnly,

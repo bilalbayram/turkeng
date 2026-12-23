@@ -71,10 +71,19 @@ final class AppSettings {
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
 
-        let engineRawValue = userDefaults.string(forKey: Self.translationEngineKey)
-            ?? userDefaults.string(forKey: Self.legacyBackendKey)
-            ?? TranslationMode.appleWithMyMemory.rawValue
-        self.translationMode = TranslationMode(rawValue: engineRawValue) ?? .appleWithMyMemory
+        if let storedRawValue = userDefaults.string(forKey: Self.translationEngineKey)
+            ?? userDefaults.string(forKey: Self.legacyBackendKey),
+           let storedMode = TranslationMode(rawValue: storedRawValue) {
+            self.translationMode = storedMode
+        } else {
+            let initialMode: TranslationMode = AppleIntelligenceStatus.current().isAvailable
+                ? .appleWithIntelligence
+                : .appleWithMyMemory
+            self.translationMode = initialMode
+            // Persist the initial choice so temporary Apple Intelligence unavailability
+            // never silently switches an on-device configuration to a network provider.
+            userDefaults.set(initialMode.rawValue, forKey: Self.translationEngineKey)
+        }
 
         let modRaw = userDefaults.string(forKey: "hotkeyModifier") ?? HotkeyModifier.option.rawValue
         self.hotkeyModifier = HotkeyModifier(rawValue: modRaw) ?? .option

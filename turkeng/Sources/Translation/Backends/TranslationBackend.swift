@@ -2,6 +2,7 @@ import Foundation
 import NaturalLanguage
 
 enum TranslationServiceProvider: String, Identifiable, Equatable {
+    case appleIntelligence
     case myMemory
     case google
 
@@ -9,6 +10,8 @@ enum TranslationServiceProvider: String, Identifiable, Equatable {
 
     var label: String {
         switch self {
+        case .appleIntelligence:
+            "Apple Intelligence"
         case .myMemory:
             "MyMemory"
         case .google:
@@ -19,6 +22,8 @@ enum TranslationServiceProvider: String, Identifiable, Equatable {
 
 enum TranslationBackendError: Equatable, LocalizedError {
     case missingAPIKey
+    case appleIntelligenceUnavailable(String)
+    case appleIntelligenceFailed(String)
     case invalidRequest
     case invalidResponseStatus(Int)
     case invalidPayload(String)
@@ -29,6 +34,10 @@ enum TranslationBackendError: Equatable, LocalizedError {
         switch self {
         case .missingAPIKey:
             "Add a Google Translate API key in Settings to use Google Translate."
+        case .appleIntelligenceUnavailable(let reason):
+            reason
+        case .appleIntelligenceFailed(let reason):
+            reason
         case .invalidRequest:
             "The translation request could not be created."
         case .invalidResponseStatus(let statusCode):

@@ -6,9 +6,11 @@ struct ThinScrollbar: ViewModifier {
     private struct Metrics: Equatable {
         var offset: CGFloat = 0
         var insetTop: CGFloat = 0
+        var insetBottom: CGFloat = 0
         var content: CGFloat = 0
         var viewport: CGFloat = 0
-        var scrollable: Bool { content > viewport + 1 }
+        var visibleHeight: CGFloat { max(0, viewport - insetTop - insetBottom) }
+        var scrollable: Bool { content > visibleHeight + 1 }
     }
 
     @State private var isScrolling = false
@@ -38,6 +40,7 @@ struct ThinScrollbar: ViewModifier {
                 Metrics(
                     offset: geo.contentOffset.y,
                     insetTop: geo.contentInsets.top,
+                    insetBottom: geo.contentInsets.bottom,
                     content: geo.contentSize.height,
                     viewport: geo.containerSize.height
                 )
@@ -90,11 +93,11 @@ struct ThinScrollbar: ViewModifier {
 
     private var thumbHeight: CGFloat {
         guard metrics.content > 0 else { return minThumb }
-        return min(track, max(minThumb, track * metrics.viewport / metrics.content))
+        return min(track, max(minThumb, track * metrics.visibleHeight / metrics.content))
     }
 
     private var thumbOffset: CGFloat {
-        let maxScroll = max(0, metrics.content - metrics.viewport)
+        let maxScroll = max(0, metrics.content - metrics.visibleHeight)
         guard maxScroll > 0 else { return inset }
         let fraction = min(1, max(0, (metrics.offset + metrics.insetTop) / maxScroll))
         return inset + fraction * (track - thumbHeight)

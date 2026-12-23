@@ -5,13 +5,13 @@ import PackageDescription
     import struct ProjectDescription.PackageSettings
 
     let packageSettings = PackageSettings(
-        // Customize the product types for specific package product
-        // Default is .staticFramework
-        // productTypes: ["Alamofire": .framework,]
         productTypes: [:],
-        // Raise dependencies' deployment targets so they build against the
-        // current macOS SDK (HotKey ships a 10.13 target the SDK rejects).
-        baseSettings: .settings(base: ["MACOSX_DEPLOYMENT_TARGET": "15.0"])
+        // Override HotKey's 10.13 target deployment target so Debug and Release builds
+        // resolve cleanly against modern macOS SDKs.
+        baseSettings: .settings(base: ["MACOSX_DEPLOYMENT_TARGET": "15.0"]),
+        targetSettings: [
+            "HotKey": .settings(base: ["MACOSX_DEPLOYMENT_TARGET": "15.0"])
+        ]
     )
 #endif
 

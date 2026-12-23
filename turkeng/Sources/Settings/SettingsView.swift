@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Translation
 
@@ -76,9 +77,48 @@ struct SettingsView: View {
                 Text("Translation Backend")
             } footer: {
                 Text(
-                    "Apple Translation runs on-device with high quality. "
+                    "Apple Translation and Apple Intelligence run completely on-device with no API key. "
                         + "MyMemory provides crowdsourced alternatives. "
-                        + "Google Translate uses your own API key and adds a network-backed machine translation option."
+                        + "Google Translate uses your own API key."
+                )
+            }
+
+            // MARK: - Apple Intelligence & Siri
+            Section {
+                let aiStatus = AppleIntelligenceStatus.current()
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Apple Intelligence")
+                        Label(
+                            aiStatus.label,
+                            systemImage: aiStatus.isAvailable ? "sparkles" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(aiStatus.isAvailable ? .green : .orange)
+                    }
+                    Spacer()
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Siri, Spotlight & Shortcuts")
+                        Text("Say “Translate with turkeng” or “Open turkeng”")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Shortcuts…") {
+                        if let url = URL(string: "shortcuts://") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+            } header: {
+                Text("Apple Intelligence & Siri")
+            } footer: {
+                Text(
+                    "Use Siri or Shortcuts to translate inline without opening the window, "
+                        + "or jump straight into the floating panel. Inline Apple Translation requires macOS 26 or later."
                 )
             }
 

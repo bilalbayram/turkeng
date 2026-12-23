@@ -3,10 +3,16 @@ import SwiftUI
 /// Scroll-driven edge mask for a list underlapping the palette's floating header and bottom bar.
 /// Rows soften as they approach a floating bar, ghost beneath it, and vanish at the window edge.
 struct EdgeDissolveMask: ViewModifier {
-    private let topFade: CGFloat = Theme.Size.headerHeight + Theme.Size.headerPadding + 32
-    private let bottomFade: CGFloat = Theme.Size.bottomBarHeight + 28
-    private static let topMinAlpha: CGFloat = 0.15
-    private static let bottomMinAlpha: CGFloat = 0.25
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    private var topFade: CGFloat { topInset + 28 }
+    private var bottomFade: CGFloat { bottomInset + 28 }
+    /// Fixed scroll-distance ramp decoupled from tall expanded headers so rows fade quickly as they enter the editor.
+    private static let topEaseRamp: CGFloat = 44
+    private static let bottomEaseRamp: CGFloat = 56
+    private static let topMinAlpha: CGFloat = 0.04
+    private static let bottomMinAlpha: CGFloat = 0.20
 
     @State private var topDistance: CGFloat = 0
     @State private var bottomDistance: CGFloat = 0
@@ -33,31 +39,43 @@ struct EdgeDissolveMask: ViewModifier {
                 bottomDistance = max(0, new.bottom)
                 canScroll = new.canScroll
             }
-            .mask(
-                // Spans the scroll view's full frame so safe-area insets don't shift the fade onto at-rest rows.
-                GeometryReader { geo in
-                    LinearGradient(
-                        stops: stops(height: geo.size.height),
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+            .mask {
+                if canScroll {
+                    // Spans the scroll view's full frame so safe-area insets don't shift the fade onto at-rest rows.
+                    GeometryReader { geo in
+                        LinearGradient(
+                            stops: stops(height: geo.size.height),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .ignoresSafeArea()
+                } else {
+                    Rectangle()
+                        .ignoresSafeArea()
                 }
-                .ignoresSafeArea()
-            )
+            }
     }
 
     private func stops(height: CGFloat) -> [Gradient.Stop] {
         guard canScroll, height > 0 else { return [.init(color: .black, location: 0)] }
-        let topAlpha = 1 - (1 - Self.topMinAlpha) * min(topDistance / topFade, 1)
-        let bottomAlpha = 1 - (1 - Self.bottomMinAlpha) * min(bottomDistance / bottomFade, 1)
-        let topFraction = min(0.45, topFade / height)
-        let bottomFraction = min(0.45, bottomFade / height)
+        let topProgress = min(topDistance / Self.topEaseRamp, 1)
+        let bottomProgress = min(bottomDistance / Self.bottomEaseRamp, 1)
+        let topAlpha = 1 - (1 - Self.topMinAlpha) * topProgress
+        let bottomAlpha = 1 - (1 - Self.bottomMinAlpha) * bottomProgress
+
+        // Keep top/bottom bands strictly non-overlapping even when an expanded header is tall.
+        let topClearEdge = min(0.75, topInset / height)
+        let topEnd = min(0.85, topFade / height)
+        let bottomEnd = max(topEnd, 1 - bottomFade / height)
+        let bottomMid = min(1, bottomEnd + (1 - bottomEnd) / 2)
+
         return [
             .init(color: .black.opacity(0), location: 0),
-            .init(color: .black.opacity(topAlpha), location: topFraction / 2),
-            .init(color: .black, location: topFraction),
-            .init(color: .black, location: 1 - bottomFraction),
-            .init(color: .black.opacity(bottomAlpha), location: 1 - bottomFraction / 2),
+            .init(color: .black.opacity(topAlpha), location: max(0, min(topClearEdge, topEnd))),
+            .init(color: .black, location: topEnd),
+            .init(color: .black, location: bottomEnd),
+            .init(color: .black.opacity(bottomAlpha), location: bottomMid),
             .init(color: .black.opacity(0), location: 1)
         ]
     }
@@ -65,7 +83,10 @@ struct EdgeDissolveMask: ViewModifier {
 
 extension View {
     /// Attach to a `ScrollView` before `thinScrollbar()` so the scrollbar overlay stays unmasked.
-    func edgeDissolve() -> some View {
-        modifier(EdgeDissolveMask())
+    func edgeDissolve(
+        topInset: CGFloat = Theme.Size.compactHeight,
+        bottomInset: CGFloat = Theme.Size.bottomBarHeight
+    ) -> some View {
+        modifier(EdgeDissolveMask(topInset: topInset, bottomInset: bottomInset))
     }
 }

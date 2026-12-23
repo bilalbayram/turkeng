@@ -3,10 +3,19 @@ import Translation
 
 struct TranslationPanelView: View {
     @Bindable var service: TranslationService
+    var presentationState: PanelPresentationState
+    @Environment(\.openSettings) private var openSettings
     @FocusState private var focusedField: FocusTarget?
-    @State private var copiedIndex: Int?
+    @State private var copiedMatchID: String?
+    @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var expandedMode = false
     @State private var listContentHeight: CGFloat = 0
+    @State private var lastSettledResultsHeight: CGFloat = 0
+    @State private var expandedHeaderHeight: CGFloat = Theme.Size.compactHeight
+
+    private var activeHeaderHeight: CGFloat {
+        expandedMode ? expandedHeaderHeight : Theme.Size.compactHeight
+    }
 
     private enum FocusTarget: Hashable {
         case shortInput
@@ -35,7 +44,8 @@ struct TranslationPanelView: View {
     }
 
     private var resolvedResultsHeight: CGFloat {
-        let measured = listContentHeight > 0 ? listContentHeight : 72
+        let fallback = lastSettledResultsHeight > 0 ? lastSettledResultsHeight : 72
+        let measured = listContentHeight > 0 ? listContentHeight : fallback
         return min(measured, maxResultsHeight)
     }
 
@@ -44,23 +54,32 @@ struct TranslationPanelView: View {
     }
 
     private var selectedMatchID: String? {
+        if let id = service.selectedMatchID, service.matches.contains(where: { $0.id == id }) {
+            return id
+        }
         guard service.matches.indices.contains(service.selectedIndex) else { return nil }
         return service.matches[service.selectedIndex].id
     }
 
     var body: some View {
-        Group {
-            if isCompact {
-                Color.clear.frame(height: 0)
-            } else {
+        // Use a stable ZStack so `header` (and its TextField) is NEVER torn down or rebuilt
+        // when `isCompact` flips from true -> false on the first typed character.
+        ZStack(alignment: .top) {
+            if !isCompact {
                 bodyArea
+                    .frame(maxWidth: .infinity)
             }
-        }
-        // Header stays in one structural position across compact <-> expanded so the input never loses focus.
-        .safeAreaInset(edge: .top, spacing: 0) {
+
             header
+                .onGeometryChange(for: CGFloat.self) { geo in
+                    geo.size.height
+                } action: { newHeight in
+                    if expandedMode, abs(newHeight - expandedHeaderHeight) > 0.5, newHeight > 0 {
+                        expandedHeaderHeight = newHeight
+                    }
+                }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .overlay(alignment: .bottom) {
             if !isCompact {
                 bottomBar
             }
@@ -87,12 +106,9 @@ struct TranslationPanelView: View {
             await service.performAppleTranslation(using: session)
         }
         .onChange(of: service.inputText) {
-            if isLongInput && !expandedMode {
-                expandedMode = true
-            } else if !isLongInput && expandedMode {
-                expandedMode = false
-            }
-            service.onInputChanged()
+            clearCopyFeedback()
+            syncExpandedModeWithInput()
+            service.onUserInputEdited()
         }
         .onChange(of: expandedMode) {
             focusedField = expandedMode ? .longInput : .shortInput
@@ -100,13 +116,35 @@ struct TranslationPanelView: View {
         .onChange(of: service.matches.isEmpty) { _, isEmpty in
             if isEmpty { listContentHeight = 0 }
         }
+        .onChange(of: isCompact) { _, compact in
+            if compact {
+                listContentHeight = 0
+                lastSettledResultsHeight = 0
+                expandedHeaderHeight = Theme.Size.compactHeight
+            }
+        }
+        .onChange(of: presentationState.focusToken) {
+            clearCopyFeedback()
+            syncExpandedModeWithInput()
+            focusedField = expandedMode ? .longInput : .shortInput
+        }
+        .onChange(of: presentationState.openSettingsToken) {
+            openSettings()
+        }
         .onAppear {
-            expandedMode = false
-            focusedField = .shortInput
+            syncExpandedModeWithInput()
+            focusedField = expandedMode ? .longInput : .shortInput
         }
     }
 
-    // MARK: - Floating transparent header
+    private func syncExpandedModeWithInput() {
+        let shouldExpand = isLongInput
+        if expandedMode != shouldExpand {
+            expandedMode = shouldExpand
+        }
+    }
+
+    // MARK: - Floating transparent header (structurally fixed)
 
     private var header: some View {
         HStack(alignment: expandedMode ? .top : .center, spacing: 0) {
@@ -124,6 +162,15 @@ struct TranslationPanelView: View {
 
             inputView
 
+            headerTrailingControls
+        }
+        .frame(minHeight: Theme.Size.headerHeight)
+        .padding(.vertical, Theme.Size.headerPadding)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var headerTrailingControls: some View {
+        HStack(spacing: 0) {
             if hasInput, let direction = service.currentDirection {
                 Spacer().frame(width: Theme.Spacing.md)
                 directionButton(direction)
@@ -138,12 +185,9 @@ struct TranslationPanelView: View {
                 Spacer().frame(width: Theme.Spacing.md * 2)
             }
         }
-        .frame(minHeight: Theme.Size.headerHeight)
-        .padding(.vertical, Theme.Size.headerPadding)
-        .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Body / results area (no dividers — floats beneath header and bottom bar)
+    // MARK: - Body / results area (underlaps floating header and bottom bar)
 
     @ViewBuilder
     private var bodyArea: some View {
@@ -154,39 +198,59 @@ struct TranslationPanelView: View {
                     .foregroundStyle(Theme.Colors.textSecondary)
                     .symbolEffect(.variableColor.iterative)
             }
+            .frame(minHeight: min(lastSettledResultsHeight, maxResultsHeight), alignment: .top)
+            .padding(.top, activeHeaderHeight)
+            .padding(.bottom, Theme.Size.bottomBarHeight)
         } else if let statusMessage = service.statusMessage {
             statusRow(message: statusMessage) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.Colors.warning)
             }
+            .padding(.top, activeHeaderHeight)
+            .padding(.bottom, Theme.Size.bottomBarHeight)
         } else if !service.matches.isEmpty {
             resultsScrollView
         } else {
             // Expanded multiline input before matches arrive.
-            Color.clear.frame(height: Theme.Spacing.sm)
+            Color.clear
+                .frame(height: activeHeaderHeight + Theme.Spacing.sm + Theme.Size.bottomBarHeight)
         }
     }
 
+    private var alternativesSectionTitle: String {
+        let alternatives = service.matches.dropFirst()
+        if !alternatives.isEmpty, alternatives.allSatisfy({ $0.source == .appleIntelligence }) {
+            return "Apple Intelligence"
+        }
+        return "Alternatives"
+    }
+
+    private var singleSectionTitle: String {
+        if service.matches.allSatisfy({ $0.source == .appleIntelligence }) {
+            return "Apple Intelligence"
+        }
+        return service.matches.count == 1 ? "Translation" : "Translations"
+    }
+
     private var resultsScrollView: some View {
-        ScrollViewReader { proxy in
+        let matchesSnapshot = service.matches
+        let activeID = selectedMatchID
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                    if hasPrimaryWithAlternatives {
+                    if hasPrimaryWithAlternatives, let primary = matchesSnapshot.first {
                         SectionHeader(title: "Translation", isFirst: true)
-                        resultRow(at: 0, match: service.matches[0])
+                        resultRow(match: primary, activeID: activeID)
 
-                        SectionHeader(title: "Alternatives", isFirst: false)
-                        ForEach(1..<service.matches.count, id: \.self) { index in
-                            resultRow(at: index, match: service.matches[index])
+                        SectionHeader(title: alternativesSectionTitle, isFirst: false)
+                        ForEach(Array(matchesSnapshot.dropFirst()), id: \.id) { match in
+                            resultRow(match: match, activeID: activeID)
                         }
                     } else {
-                        SectionHeader(
-                            title: service.matches.count == 1 ? "Translation" : "Translations",
-                            isFirst: true
-                        )
-                        ForEach(Array(service.matches.enumerated()), id: \.element.id) { index, match in
-                            resultRow(at: index, match: match)
+                        SectionHeader(title: singleSectionTitle, isFirst: true)
+                        ForEach(matchesSnapshot, id: \.id) { match in
+                            resultRow(match: match, activeID: activeID)
                         }
                     }
                 }
@@ -196,13 +260,17 @@ struct TranslationPanelView: View {
                 .onGeometryChange(for: CGFloat.self) { geo in
                     geo.size.height
                 } action: { newHeight in
+                    guard abs(newHeight - listContentHeight) > 0.5 else { return }
                     listContentHeight = newHeight
+                    lastSettledResultsHeight = min(newHeight, maxResultsHeight)
                 }
                 .hideNativeScrollers()
             }
-            .frame(height: resolvedResultsHeight)
+            .safeAreaPadding(.top, activeHeaderHeight)
+            .safeAreaPadding(.bottom, Theme.Size.bottomBarHeight)
+            .frame(height: activeHeaderHeight + resolvedResultsHeight + Theme.Size.bottomBarHeight)
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .edgeDissolve()
+            .edgeDissolve(topInset: activeHeaderHeight, bottomInset: Theme.Size.bottomBarHeight)
             .thinScrollbar()
             .onChange(of: selectedMatchID) { _, id in
                 guard let id else { return }
@@ -213,15 +281,14 @@ struct TranslationPanelView: View {
         }
     }
 
-    private func resultRow(at index: Int, match: TranslationMatch) -> some View {
+    private func resultRow(match: TranslationMatch, activeID: String?) -> some View {
         ResultRow(
             match: match,
-            isSelected: index == service.selectedIndex,
-            isCopied: copiedIndex == index,
+            isSelected: match.id == activeID,
+            isCopied: copiedMatchID == match.id,
             expandedMode: expandedMode
         ) {
-            service.selectedIndex = index
-            performCopy()
+            performCopy(matchID: match.id)
         }
         .id(match.id)
     }
@@ -266,8 +333,8 @@ struct TranslationPanelView: View {
     private var actionCapsule: some View {
         HStack(spacing: Theme.Spacing.xxs) {
             if !service.matches.isEmpty {
-                let isCopied = copiedIndex == service.selectedIndex
-                BarButton(action: performCopy) {
+                let isCopied = selectedMatchID != nil && copiedMatchID == selectedMatchID
+                BarButton(action: performCopySelected) {
                     HStack(spacing: Theme.Spacing.sm) {
                         if isCopied {
                             Image(systemName: "checkmark")
@@ -327,40 +394,41 @@ struct TranslationPanelView: View {
                 .onKeyPress(phases: [.down]) { keyPress in
                     guard keyPress.key == .return else { return .ignored }
                     guard keyPress.modifiers.isEmpty else { return .ignored }
-                    performCopy()
+                    performCopySelected()
                     return .handled
                 }
         } else {
-            ZStack(alignment: .leading) {
-                if service.inputText.isEmpty {
-                    Text("Translate Turkish ↔ English…")
-                        .font(Theme.Typography.searchField)
-                        .foregroundStyle(Theme.Colors.textTertiary)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
+            // Keep TextField as the sole structural view with placeholder & ghost text in
+            // `.background` so typing character 1 never shifts ZStack child identities.
+            TextField("", text: $service.inputText)
+                .textFieldStyle(.plain)
+                .font(Theme.Typography.searchField)
+                .foregroundStyle(Theme.Colors.textPrimary)
+                .focused($focusedField, equals: .shortInput)
+                .onSubmit {
+                    performCopySelected()
                 }
+                .accessibilityLabel("Translate Turkish to English or English to Turkish")
+                .background(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Text("Translate Turkish ↔ English…")
+                            .font(Theme.Typography.searchField)
+                            .foregroundStyle(Theme.Colors.textTertiary)
+                            .lineLimit(1)
+                            .opacity(service.inputText.isEmpty ? 1 : 0)
 
-                HStack(spacing: 0) {
-                    Text(service.inputText)
-                        .font(Theme.Typography.searchField)
-                        .opacity(0)
-                    Text(service.computeGhostText())
-                        .font(Theme.Typography.searchField)
-                        .foregroundStyle(Theme.Colors.textTertiary)
-                }
-                .allowsHitTesting(false)
-
-                TextField("", text: $service.inputText)
-                    .textFieldStyle(.plain)
-                    .font(Theme.Typography.searchField)
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                    .focused($focusedField, equals: .shortInput)
-                    .onSubmit {
-                        performCopy()
+                        HStack(spacing: 0) {
+                            Text(service.inputText)
+                                .font(Theme.Typography.searchField)
+                                .opacity(0)
+                            Text(service.computeGhostText())
+                                .font(Theme.Typography.searchField)
+                                .foregroundStyle(Theme.Colors.textTertiary)
+                        }
                     }
-                    .accessibilityLabel("Translate Turkish to English or English to Turkish")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+                    .allowsHitTesting(false)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -377,16 +445,29 @@ struct TranslationPanelView: View {
         .help("Reverse direction  ⌘R")
     }
 
-    private func performCopy() {
-        guard service.copySelected() != nil else { return }
-        let idx = service.selectedIndex
+    private func clearCopyFeedback() {
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+        copiedMatchID = nil
+    }
+
+    private func performCopySelected() {
+        guard let targetID = selectedMatchID else { return }
+        performCopy(matchID: targetID)
+    }
+
+    private func performCopy(matchID: String) {
+        guard service.copy(id: matchID) != nil else { return }
+        copyFeedbackTask?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
-            copiedIndex = idx
+            copiedMatchID = matchID
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Theme.Duration.copyFeedback) {
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(Theme.Duration.copyFeedback))
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) {
-                if copiedIndex == idx {
-                    copiedIndex = nil
+                if copiedMatchID == matchID {
+                    copiedMatchID = nil
                 }
             }
         }
@@ -469,8 +550,13 @@ private struct ResultRow: View {
             }
             .foregroundStyle(Theme.Colors.success)
             .transition(.scale.combined(with: .opacity))
+        } else if match.source == .appleIntelligence {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.Colors.textTertiary)
         } else if !match.isPrimary {
-            let pct = Int(match.matchScore * 100)
+            let clamped = match.matchScore.isFinite ? min(max(match.matchScore, 0), 1) : 0
+            let pct = Int((clamped * 100).rounded())
             Text("\(pct)%")
                 .font(Theme.Typography.score)
                 .foregroundStyle(Theme.Colors.textTertiary)

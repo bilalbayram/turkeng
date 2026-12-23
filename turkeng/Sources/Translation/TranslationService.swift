@@ -3,17 +3,43 @@ import NaturalLanguage
 import OSLog
 import Translation
 
+enum TranslationMatchSource: Equatable, Sendable {
+    case appleTranslation
+    case appleIntelligence
+    case myMemory
+    case google
+    case other
+}
+
 struct TranslationMatch: Identifiable, Equatable {
     let id: String
     let translation: String
     let matchScore: Double // 0.0–1.0
-    let contextHint: String? // "Noun", "Verb", "Adjective", etc.
-    let isPrimary: Bool // true = Apple Translation result
+    let contextHint: String? // "Noun", "Verb", "Formal", "Idiom", etc.
+    let isPrimary: Bool // true = Apple Translation primary result
+    let source: TranslationMatchSource
+
+    init(
+        id: String,
+        translation: String,
+        matchScore: Double,
+        contextHint: String?,
+        isPrimary: Bool,
+        source: TranslationMatchSource = .other
+    ) {
+        self.id = id
+        self.translation = translation
+        self.matchScore = matchScore
+        self.contextHint = contextHint
+        self.isPrimary = isPrimary
+        self.source = source
+    }
 }
 
 @Observable
 final class TranslationService {
     private struct AppleTranslationRequest {
+        let generation: UInt64
         let text: String
         let direction: TranslationDirection
         let configuration: TranslationSession.Configuration
@@ -24,9 +50,15 @@ final class TranslationService {
     var isTranslating: Bool = false
     var matches: [TranslationMatch] = []
     var selectedIndex: Int = 0
+    private(set) var selectedMatchID: String?
     var currentDirection: TranslationDirection?
     var isDirectionReversed = false
     private(set) var statusMessage: String?
+
+    static var supportsDirectAppleTranslation: Bool {
+        if #available(macOS 26.0, *) { return true }
+        return false
+    }
 
     var appleTranslationConfiguration: TranslationSession.Configuration? {
         appleTranslationRequest?.configuration
@@ -37,16 +69,25 @@ final class TranslationService {
     }
 
     private var debounceTask: Task<Void, Never>?
+    private var appleTranslationTask: Task<Void, Never>?
     private var serviceBackendTasks: [Task<Void, Never>] = []
     private var appleResult: TranslationMatch?
     private var appleTranslationRequest: AppleTranslationRequest?
+    private var appleTranslationInFlight = false
     private var appleFailureMessage: String?
     private var serviceBackendResults: [TranslationServiceProvider: [TranslationMatch]] = [:]
     private var serviceBackendFailures: [TranslationServiceProvider: TranslationBackendError] = [:]
     private var activeServiceProviders: [TranslationServiceProvider] = []
-    private var currentRequestText: String?
+    private var installedDirections: Set<String> = []
+    /// Retained per language pair so consecutive macOS 15 `.translationTask` replacements
+    /// advance `.version` on invalidate() instead of comparing equal.
+    private var lastAppleConfigurations: [String: TranslationSession.Configuration] = [:]
+    private var requestGeneration: UInt64 = 0
+    private var hasExplicitSelection = false
+    private var lastScheduledInput: String?
     private var autocomplete = TranslationAutocomplete()
     private let debounceDuration: Duration
+    private let directAppleTranslationSupported: Bool
     private let settingsProvider: () -> TranslationRuntimeSettings
     private let backendProvider: (TranslationRuntimeSettings) -> [any TranslationBackend]
     private let clipboardWriter: any TranslationClipboardWriting
@@ -55,6 +96,7 @@ final class TranslationService {
 
     init(
         debounceDuration: Duration = .milliseconds(300),
+        directAppleTranslationSupported: Bool = TranslationService.supportsDirectAppleTranslation,
         settingsProvider: @escaping () -> TranslationRuntimeSettings,
         backendProvider: @escaping (TranslationRuntimeSettings) -> [any TranslationBackend] =
             TranslationService.liveBackends,
@@ -66,6 +108,7 @@ final class TranslationService {
         )
     ) {
         self.debounceDuration = debounceDuration
+        self.directAppleTranslationSupported = directAppleTranslationSupported
         self.settingsProvider = settingsProvider
         self.backendProvider = backendProvider
         self.clipboardWriter = clipboardWriter
@@ -75,12 +118,30 @@ final class TranslationService {
 }
 
 extension TranslationService {
+    func prewarmIfNeeded() {
+        let settings = settingsProvider()
+        if settings.serviceProvider == .appleIntelligence {
+            AppleIntelligenceBackend.prewarmIfAvailable()
+        }
+    }
+
     func replaceInput(with text: String) {
         inputText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         onInputChanged()
     }
 
+    /// Called by the SwiftUI editor's `onChange(of: inputText)`. Skips duplicate scheduling
+    /// when `replaceInput` or `acceptGhostText` already scheduled the exact same input.
+    func onUserInputEdited() {
+        if let lastScheduledInput, lastScheduledInput == inputText {
+            self.lastScheduledInput = nil
+            return
+        }
+        onInputChanged()
+    }
+
     func onInputChanged() {
+        lastScheduledInput = inputText
         debounceTask?.cancel()
         cancelActiveTranslation()
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,8 +164,36 @@ extension TranslationService {
         }
     }
 
-    func reset() {
+    func cancelPendingWork() {
         debounceTask?.cancel()
+        debounceTask = nil
+        cancelActiveTranslation()
+        isTranslating = false
+    }
+
+    func handleSettingsChanged(isPanelVisible: Bool) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        cancelActiveTranslation()
+
+        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isPanelVisible, !trimmed.isEmpty else {
+            resetVisibleResults()
+            return
+        }
+
+        currentDirection = previewDirection(for: trimmed)
+        beginTranslation()
+        debounceTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            await translateNow(trimmed)
+        }
+    }
+
+    func reset() {
+        lastScheduledInput = nil
+        debounceTask?.cancel()
+        debounceTask = nil
         cancelActiveTranslation()
         inputText = ""
         resetVisibleResults()
@@ -142,6 +231,7 @@ extension TranslationService {
         beginTranslation()
 
         debounceTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
             await translateNow(trimmed)
         }
     }
@@ -150,19 +240,46 @@ extension TranslationService {
 
     func selectNext() {
         guard !matches.isEmpty else { return }
-        selectedIndex = min(selectedIndex + 1, matches.count - 1)
+        let nextIndex = min(selectedIndex + 1, matches.count - 1)
+        selectedIndex = nextIndex
+        selectedMatchID = matches[nextIndex].id
+        hasExplicitSelection = true
     }
 
     func selectPrevious() {
         guard !matches.isEmpty else { return }
-        selectedIndex = max(selectedIndex - 1, 0)
+        let previousIndex = max(selectedIndex - 1, 0)
+        selectedIndex = previousIndex
+        selectedMatchID = matches[previousIndex].id
+        hasExplicitSelection = true
+    }
+
+    func select(id: String) {
+        guard let index = matches.firstIndex(where: { $0.id == id }) else { return }
+        selectedIndex = index
+        selectedMatchID = id
+        hasExplicitSelection = true
     }
 
     // MARK: - Copy
 
     func copySelected() -> String? {
-        guard selectedIndex < matches.count else { return nil }
+        if let selectedMatchID, let match = matches.first(where: { $0.id == selectedMatchID }) {
+            clipboardWriter.copy(match.translation)
+            return match.translation
+        }
+        guard matches.indices.contains(selectedIndex) else { return nil }
         let text = matches[selectedIndex].translation
+        clipboardWriter.copy(text)
+        return text
+    }
+
+    func copy(id: String) -> String? {
+        guard let index = matches.firstIndex(where: { $0.id == id }) else { return nil }
+        selectedIndex = index
+        selectedMatchID = id
+        hasExplicitSelection = true
+        let text = matches[index].translation
         clipboardWriter.copy(text)
         return text
     }
@@ -183,52 +300,103 @@ extension TranslationService {
 
 extension TranslationService {
     // MARK: - Translation Orchestration
+
     @MainActor
-    func translateNow(_ text: String) async {
+    func translateNow(
+        _ text: String,
+        forcedDirection: TranslationDirection? = nil,
+        headless: Bool = false
+    ) async {
+        guard !Task.isCancelled else { return }
+
         let settings = settingsProvider()
         let serviceBackends = backendProvider(settings)
 
         cancelActiveTranslation()
-        currentRequestText = text
+        let generation = nextGeneration()
         appleFailureMessage = nil
         activeServiceProviders = serviceBackends.map(\.provider)
 
-        let direction = await resolveDirection(for: text, backends: serviceBackends)
-        guard !Task.isCancelled else { return }
-        guard currentRequestText == text else { return }
-
-        currentDirection = direction
-        await prepareAppleTranslationIfNeeded(text: text, direction: direction, settings: settings)
-        guard currentRequestText == text else { return }
-
-        for serviceBackend in serviceBackends {
-            let task = Task { @MainActor in
-                let result = await serviceBackend.translate(text: text, direction: direction)
-                guard !Task.isCancelled else { return }
-                guard currentRequestText == text else { return }
-                handleBackendCompletion(result, from: serviceBackend.provider)
-                mergeResults()
+        await withTaskCancellationHandler {
+            let direction: TranslationDirection
+            if let forcedDirection {
+                guard !Task.isCancelled, requestGeneration == generation else { return }
+                direction = forcedDirection
+                currentDirection = forcedDirection
+            } else {
+                guard let resolved = await resolveDirection(
+                    for: text,
+                    backends: serviceBackends,
+                    generation: generation
+                ) else {
+                    return
+                }
+                guard !Task.isCancelled, requestGeneration == generation else { return }
+                direction = resolved
+                currentDirection = direction
             }
-            serviceBackendTasks.append(task)
+
+            await prepareAppleTranslationIfNeeded(
+                text: text,
+                direction: direction,
+                settings: settings,
+                generation: generation,
+                headless: headless
+            )
+            guard !Task.isCancelled, requestGeneration == generation else { return }
+
+            var spawnedTasks: [Task<Void, Never>] = []
+
+            if let appleTranslationTask {
+                spawnedTasks.append(appleTranslationTask)
+            }
+
+            for serviceBackend in serviceBackends {
+                let task = Task { @MainActor in
+                    let result = await serviceBackend.translate(text: text, direction: direction)
+                    guard !Task.isCancelled, requestGeneration == generation else { return }
+                    handleBackendCompletion(result, from: serviceBackend.provider)
+                    mergeResults()
+                }
+                serviceBackendTasks.append(task)
+                spawnedTasks.append(task)
+            }
+
+            mergeResults()
+
+            for task in spawnedTasks {
+                await task.value
+            }
+
+            guard !Task.isCancelled, requestGeneration == generation else { return }
+
+            mergeResults()
+            autocomplete.record(text)
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.requestGeneration == generation else { return }
+                self.cancelActiveTranslation()
+            }
         }
-
-        mergeResults()
-
-        autocomplete.record(text)
     }
 
+    /// Fallback path for macOS 15 SwiftUI `.translationTask`.
     @MainActor
     func performAppleTranslation(using session: TranslationSession) async {
         guard let request = appleTranslationRequest else { return }
-        guard currentRequestText == request.text else { return }
+        let generation = request.generation
+        guard requestGeneration == generation else { return }
 
         do {
             let response = try await session.translate(request.text)
-            guard currentRequestText == request.text else { return }
-            applyAppleResult(response.targetText, for: request)
+            guard !Task.isCancelled, requestGeneration == generation else { return }
+            applyAppleResult(response.targetText, direction: request.direction, generation: generation)
+        } catch is CancellationError {
+            return
         } catch {
-            guard currentRequestText == request.text else { return }
+            guard !Task.isCancelled, requestGeneration == generation else { return }
             appleTranslationRequest = nil
+            appleTranslationInFlight = false
             appleResult = nil
             appleFailureMessage = "Apple Translation failed: \(error.localizedDescription)"
             logger.error("Apple Translation request failed: \(error.localizedDescription)")
@@ -237,20 +405,27 @@ extension TranslationService {
     }
 
     @MainActor
-    private func applyAppleResult(_ targetText: String, for request: AppleTranslationRequest) {
+    private func applyAppleResult(
+        _ targetText: String,
+        direction: TranslationDirection,
+        generation: UInt64
+    ) {
+        guard requestGeneration == generation else { return }
         appleResult = TranslationMatch(
             id: "apple-primary",
             translation: targetText,
             matchScore: 1.0,
             contextHint: partOfSpeech(
                 for: targetText,
-                language: request.direction.targetNLLanguage
+                language: direction.targetNLLanguage
             ),
-            isPrimary: true
+            isPrimary: true,
+            source: .appleTranslation
         )
         translatedText = targetText
         appleFailureMessage = nil
         appleTranslationRequest = nil
+        appleTranslationInFlight = false
         mergeResults()
     }
 
@@ -279,7 +454,7 @@ extension TranslationService {
             }
         }
 
-        let appleFinished = appleResult != nil || appleTranslationRequest == nil
+        let appleFinished = appleResult != nil || (!appleTranslationInFlight && appleTranslationRequest == nil)
         let serviceBackendsFinished = activeServiceProviders.allSatisfy { serviceBackendResults[$0] != nil }
 
         if let firstTranslation = appleResult?.translation ?? merged.first?.translation {
@@ -291,14 +466,34 @@ extension TranslationService {
         }
 
         matches = merged
-        selectedIndex = 0
+
+        if merged.isEmpty {
+            selectedIndex = 0
+            selectedMatchID = nil
+        } else if hasExplicitSelection,
+                  let selectedMatchID,
+                  let preservedIndex = merged.firstIndex(where: { $0.id == selectedMatchID }) {
+            selectedIndex = preservedIndex
+        } else {
+            selectedIndex = 0
+            selectedMatchID = merged[0].id
+        }
 
         if !merged.isEmpty || (appleFinished && serviceBackendsFinished) {
             isTranslating = false
         }
     }
 
+    private func nextGeneration() -> UInt64 {
+        requestGeneration &+= 1
+        return requestGeneration
+    }
+
     private func cancelActiveTranslation() {
+        requestGeneration &+= 1
+        appleTranslationTask?.cancel()
+        appleTranslationTask = nil
+        appleTranslationInFlight = false
         serviceBackendTasks.forEach { $0.cancel() }
         serviceBackendTasks.removeAll()
         appleResult = nil
@@ -307,13 +502,14 @@ extension TranslationService {
         serviceBackendResults = [:]
         serviceBackendFailures = [:]
         activeServiceProviders = []
-        currentRequestText = nil
     }
 
     private func resetVisibleResults() {
         translatedText = ""
         matches = []
         selectedIndex = 0
+        selectedMatchID = nil
+        hasExplicitSelection = false
         isTranslating = false
         statusMessage = nil
     }
@@ -327,17 +523,21 @@ extension TranslationService {
         isDirectionReversed ? direction.reversed() : direction
     }
 
+    @MainActor
     private func resolveDirection(
         for text: String,
-        backends: [any TranslationBackend]
-    ) async -> TranslationDirection {
+        backends: [any TranslationBackend],
+        generation: UInt64
+    ) async -> TranslationDirection? {
+        guard !Task.isCancelled, requestGeneration == generation else { return nil }
         let fallback = applyReverseOverride(to: detectDirectionUsingNaturalLanguage(for: text))
         currentDirection = fallback
 
         for backend in backends {
-            switch await backend.detectDirection(for: text) {
+            let detection = await backend.detectDirection(for: text)
+            guard !Task.isCancelled, requestGeneration == generation else { return nil }
+            switch detection {
             case .detected(let detectedDirection):
-                guard !Task.isCancelled else { return fallback }
                 return applyReverseOverride(to: detectedDirection)
             case .unavailable:
                 continue
@@ -357,36 +557,100 @@ extension TranslationService {
     private func prepareAppleTranslationIfNeeded(
         text: String,
         direction: TranslationDirection,
-        settings: TranslationRuntimeSettings
+        settings: TranslationRuntimeSettings,
+        generation: UInt64,
+        headless: Bool
     ) async {
         guard settings.usesAppleTranslation else {
             appleTranslationRequest = nil
+            appleTranslationInFlight = false
             return
         }
 
-        let availability = languageAvailabilityProvider()
-        let status = await availability.status(
-            from: direction.sourceLocaleLanguage,
-            to: direction.targetLocaleLanguage
-        )
-
-        guard !Task.isCancelled else { return }
-        guard currentRequestText == text else { return }
-
-        if status == .installed {
-            appleTranslationRequest = AppleTranslationRequest(
-                text: text,
-                direction: direction,
-                configuration: .init(
-                    source: direction.sourceLocaleLanguage,
-                    target: direction.targetLocaleLanguage
-                )
-            )
-            appleFailureMessage = nil
-        } else {
+        if headless && !directAppleTranslationSupported {
             appleTranslationRequest = nil
-            appleFailureMessage = "Download the \(direction.badgeLabel) Apple language pack in Settings."
+            appleTranslationInFlight = false
+            appleFailureMessage =
+                "Inline Siri and Shortcuts Apple Translation requires macOS 26 or later. "
+                + "Use Open Translator or choose another backend in Settings."
+            return
         }
+
+        let isInstalled: Bool
+        if installedDirections.contains(direction.langPair) {
+            isInstalled = true
+        } else {
+            let availability = languageAvailabilityProvider()
+            let status = await availability.status(
+                from: direction.sourceLocaleLanguage,
+                to: direction.targetLocaleLanguage
+            )
+            guard !Task.isCancelled, requestGeneration == generation else { return }
+            isInstalled = (status == .installed)
+            if isInstalled {
+                installedDirections.insert(direction.langPair)
+            }
+        }
+
+        guard isInstalled else {
+            appleTranslationRequest = nil
+            appleTranslationInFlight = false
+            appleFailureMessage = "Download the \(direction.badgeLabel) Apple language pack in Settings."
+            return
+        }
+
+        // On macOS 26+, run TranslationSession directly without SwiftUI ViewBridge so it works
+        // both in the floating panel and headlessly inside Siri/Shortcuts App Intents.
+        if #available(macOS 26.0, *), directAppleTranslationSupported {
+            appleTranslationRequest = nil
+            appleTranslationInFlight = true
+            appleFailureMessage = nil
+            appleTranslationTask = Task { @MainActor in
+                do {
+                    let session: TranslationSession
+                    if #available(macOS 26.4, *) {
+                        session = TranslationSession(
+                            installedSource: direction.sourceLocaleLanguage,
+                            target: direction.targetLocaleLanguage,
+                            preferredStrategy: .highFidelity
+                        )
+                    } else {
+                        session = TranslationSession(
+                            installedSource: direction.sourceLocaleLanguage,
+                            target: direction.targetLocaleLanguage
+                        )
+                    }
+                    let response = try await session.translate(text)
+                    guard !Task.isCancelled, requestGeneration == generation else { return }
+                    applyAppleResult(response.targetText, direction: direction, generation: generation)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, requestGeneration == generation else { return }
+                    appleTranslationInFlight = false
+                    appleResult = nil
+                    appleFailureMessage = "Apple Translation failed: \(error.localizedDescription)"
+                    logger.error("Apple Translation request failed: \(error.localizedDescription)")
+                    mergeResults()
+                }
+            }
+            return
+        }
+
+        var configuration = lastAppleConfigurations[direction.langPair]
+            ?? TranslationSession.Configuration(
+                source: direction.sourceLocaleLanguage,
+                target: direction.targetLocaleLanguage
+            )
+        configuration.invalidate()
+        lastAppleConfigurations[direction.langPair] = configuration
+        appleTranslationRequest = AppleTranslationRequest(
+            generation: generation,
+            text: text,
+            direction: direction,
+            configuration: configuration
+        )
+        appleFailureMessage = nil
     }
 
     private func handleBackendCompletion(
@@ -430,6 +694,8 @@ extension TranslationService {
         }
 
         switch serviceProvider {
+        case .appleIntelligence:
+            return [AppleIntelligenceBackend()]
         case .myMemory:
             return [MyMemoryBackend()]
         case .google:

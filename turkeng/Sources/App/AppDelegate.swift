@@ -5,41 +5,111 @@ import HotKey
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings: AppSettings
     private let panelController: PanelController
+    private let handoffStore: ExternalHandoffStore
     let updateChecker: UpdateChecker
     private var hotKey: HotKey?
     private var runningPeer: NSRunningApplication?
     private var duplicateLaunchRelayWorkItem: DispatchWorkItem?
     private var handledExternalLaunchRequest = false
+    private var pendingDuplicateTermination = false
 
     private static let showPanelNotificationName = "com.bilalbayram.turkeng.showPanel"
-    private static let showPanelWithTextNotificationName = "com.bilalbayram.turkeng.showPanelWithText"
-    private static let textNotificationKey = "text"
+    private static let showPanelWithHandoffNotificationName = "com.bilalbayram.turkeng.showPanelWithHandoff"
 
     override init() {
         let settings = AppSettings.shared
         self.settings = settings
         self.panelController = PanelController(settings: settings)
+        self.handoffStore = ExternalHandoffStore()
         self.updateChecker = UpdateChecker()
         super.init()
     }
 
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        // Keep overlay scrollers app-wide so AppKit never flashes legacy scrollers in the panel.
-        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         runningPeer = findRunningPeer()
+        handoffStore.cleanupExpired()
 
         NSApp.setActivationPolicy(.accessory)
 
         registerHotKey()
         registerServicesProvider()
-        observeSettings()
-        listenForPanelNotifications()
+        registerIntentRouter()
+        observeHotkeySettings()
+        observeTranslationSettings()
+        // Only the primary instance observes handoff notifications so a duplicate sender
+        // can never race and consume its own handoff payload.
+        if runningPeer == nil {
+            listenForPanelNotifications()
+        }
         scheduleDuplicateLaunchRelayIfNeeded()
 
         Task { await updateChecker.checkOnLaunchIfNeeded() }
+    }
+
+    private func registerIntentRouter() {
+        TurkengIntentRouter.shared.registerOpenPanelHandler { [weak self] text in
+            self?.handleExternalOpenRequest(text: text)
+        }
+        TurkengIntentRouter.shared.registerInlineIntentStateHandler { [weak self] activeCount in
+            guard let self else { return }
+            self.handledExternalLaunchRequest = true
+            self.duplicateLaunchRelayWorkItem?.cancel()
+            self.duplicateLaunchRelayWorkItem = nil
+            if self.runningPeer != nil {
+                self.pendingDuplicateTermination = true
+                if activeCount == 0 {
+                    self.requestDuplicateTerminationIfIdle(delay: 0.5)
+                }
+            }
+        }
+    }
+
+    private func requestDuplicateTerminationIfIdle(delay: TimeInterval = 0) {
+        guard pendingDuplicateTermination,
+              runningPeer != nil,
+              TurkengIntentRouter.shared.canTerminateDuplicateProcess
+        else {
+            return
+        }
+
+        let terminate: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self,
+                  self.pendingDuplicateTermination,
+                  self.runningPeer != nil,
+                  TurkengIntentRouter.shared.canTerminateDuplicateProcess
+            else {
+                return
+            }
+            NSApp.terminate(nil)
+        }
+
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: terminate)
+        } else {
+            DispatchQueue.main.async(execute: terminate)
+        }
+    }
+
+    /// Centralized entry point for Services and App Intents. Cancels the generic
+    /// duplicate-launch relay and forwards payloads safely via the sandbox container.
+    func handleExternalOpenRequest(text: String?) {
+        handledExternalLaunchRequest = true
+        duplicateLaunchRelayWorkItem?.cancel()
+        duplicateLaunchRelayWorkItem = nil
+
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = (trimmed?.isEmpty == false) ? trimmed : nil
+
+        if let runningPeer {
+            forwardToRunningPeer(runningPeer, text: payload)
+            return
+        }
+
+        if let payload {
+            panelController.show(with: payload)
+        } else {
+            panelController.show()
+        }
     }
 
     /// Called when the user re-opens the app (e.g. from Dock or Finder)
@@ -68,23 +138,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         center.addObserver(
             self,
-            selector: #selector(handleShowPanelWithTextNotification),
-            name: .init(Self.showPanelWithTextNotificationName),
+            selector: #selector(handleShowPanelWithHandoffNotification),
+            name: .init(Self.showPanelWithHandoffNotificationName),
             object: nil
         )
     }
 
     @objc private func handleShowPanelNotification(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
-            self?.panelController.show()
+            guard let self, self.runningPeer == nil else { return }
+            self.panelController.show()
         }
     }
 
-    @objc private func handleShowPanelWithTextNotification(_ notification: Notification) {
-        let text = notification.userInfo?[Self.textNotificationKey] as? String
+    @objc private func handleShowPanelWithHandoffNotification(_ notification: Notification) {
+        let token = notification.object as? String
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if let text, !text.isEmpty {
+            guard let self, self.runningPeer == nil else { return }
+            if let text = self.handoffStore.consume(token: token), !text.isEmpty {
                 self.panelController.show(with: text)
             } else {
                 self.panelController.show()
@@ -105,9 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>
     ) {
-        handledExternalLaunchRequest = true
-        duplicateLaunchRelayWorkItem?.cancel()
-
         let selectedText =
             pasteboard.string(forType: .string)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,16 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        if let runningPeer {
-            postPanelNotification(with: selectedText)
-            runningPeer.activate()
-            DispatchQueue.main.async {
-                NSApp.terminate(nil)
-            }
-            return
-        }
-
-        panelController.show(with: selectedText)
+        handleExternalOpenRequest(text: selectedText)
     }
 
     // MARK: - Hotkey
@@ -153,21 +212,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self, !self.handledExternalLaunchRequest else { return }
-            self.postPanelNotification()
-            runningPeer.activate()
-            NSApp.terminate(nil)
+            self.forwardToRunningPeer(runningPeer, text: nil)
         }
         duplicateLaunchRelayWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: workItem)
     }
 
-    private func postPanelNotification(with text: String? = nil) {
+    private func forwardToRunningPeer(_ peer: NSRunningApplication, text: String?) {
         let center = DistributedNotificationCenter.default()
-        if let text, !text.isEmpty {
+        if let text, !text.isEmpty, let token = handoffStore.write(text: text) {
+            // Payload-free distributed notification (App Sandbox strips userInfo);
+            // the token points to the one-time handoff file in the shared container.
             center.postNotificationName(
-                .init(Self.showPanelWithTextNotificationName),
-                object: nil,
-                userInfo: [Self.textNotificationKey: text],
+                .init(Self.showPanelWithHandoffNotificationName),
+                object: token,
+                userInfo: nil,
                 deliverImmediately: true
             )
         } else {
@@ -178,16 +237,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 deliverImmediately: true
             )
         }
+        peer.activate()
+        pendingDuplicateTermination = true
+        requestDuplicateTerminationIfIdle()
     }
 
-    private func observeSettings() {
+    private func observeHotkeySettings() {
         withObservationTracking {
             _ = settings.hotkeyModifier
             _ = settings.hotkeyLetter
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 self?.registerHotKey()
-                self?.observeSettings()
+                self?.observeHotkeySettings()
+            }
+        }
+    }
+
+    private func observeTranslationSettings() {
+        withObservationTracking {
+            _ = settings.translationMode
+            _ = settings.googleAPIKey
+        } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                self?.panelController.handleTranslationSettingsChanged()
+                self?.observeTranslationSettings()
             }
         }
     }

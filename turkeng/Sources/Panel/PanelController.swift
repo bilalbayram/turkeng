@@ -1,6 +1,11 @@
 import AppKit
-import QuartzCore
 import SwiftUI
+
+@Observable
+final class PanelPresentationState {
+    var focusToken = UUID()
+    var openSettingsToken = UUID()
+}
 
 final class PanelController {
     private let panelWidth: CGFloat = Theme.Size.panelWidth
@@ -8,8 +13,10 @@ final class PanelController {
 
     private var panel: FloatingPanel?
     private let service: TranslationService
+    private let presentationState = PanelPresentationState()
     private var clickMonitor: Any?
     private var sizeObservation: NSKeyValueObservation?
+    private var pendingResizeScheduled = false
 
     var isVisible: Bool {
         panel?.isVisible == true
@@ -41,14 +48,21 @@ final class PanelController {
         presentPanel()
     }
 
+    func handleTranslationSettingsChanged() {
+        service.handleSettingsChanged(isPanelVisible: isVisible)
+    }
+
     private func presentPanel() {
         let panel = ensurePanel()
+        service.prewarmIfNeeded()
+        presentationState.focusToken = UUID()
         guard let screen = NSScreen.main else { return }
 
-        // Flush first-mount layout off-screen before sizing so the panel opens cleanly.
+        // Flush layout off-screen before sizing so prefilled/multiline opens at the right height.
         panel.contentView?.layoutSubtreeIfNeeded()
         let contentSize = panel.contentView?.fittingSize ?? NSSize(width: panelWidth, height: minimumPanelHeight)
-        let panelHeight = max(contentSize.height, minimumPanelHeight)
+        let maxHeight: CGFloat = screen.visibleFrame.height * 0.78
+        let panelHeight = min(max(contentSize.height, minimumPanelHeight), maxHeight).rounded()
 
         // Center horizontally; anchor top edge 18% below the visible screen top so it grows downward.
         let screenFrame = screen.visibleFrame
@@ -62,7 +76,11 @@ final class PanelController {
         panel.invalidateShadow()
 
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        panel.orderFrontRegardless()
+        DispatchQueue.main.async { [weak panel] in
+            guard let panel, panel.isVisible, !panel.isKeyWindow else { return }
+            panel.makeKeyAndOrderFront(nil)
+        }
 
         self.panel = panel
 
@@ -76,6 +94,8 @@ final class PanelController {
     }
 
     func hide() {
+        pendingResizeScheduled = false
+        service.cancelPendingWork()
         panel?.orderOut(nil)
         if let clickMonitor {
             NSEvent.removeMonitor(clickMonitor)
@@ -86,7 +106,7 @@ final class PanelController {
     private func ensurePanel() -> FloatingPanel {
         if let panel { return panel }
 
-        let panelView = TranslationPanelView(service: service)
+        let panelView = TranslationPanelView(service: service, presentationState: presentationState)
         let hostingView = NSHostingView(rootView: panelView)
 
         let rect = NSRect(x: 0, y: 0, width: panelWidth, height: minimumPanelHeight)
@@ -94,16 +114,30 @@ final class PanelController {
         newPanel.onAcceptGhostText = { [weak self] in
             self?.service.acceptGhostText() ?? false
         }
+        newPanel.onDismiss = { [weak self] in
+            self?.hide()
+        }
+        newPanel.onOpenSettings = { [weak self] in
+            self?.presentationState.openSettingsToken = UUID()
+        }
 
-        // KVO-observe intrinsic size changes to dynamically resize the panel
+        // Coalesce KVO intrinsic size bursts to at most one frame adjustment per runloop turn.
         sizeObservation = hostingView.observe(\.intrinsicContentSize, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.adjustPanelSize()
-            }
+            self?.schedulePanelResize()
         }
 
         self.panel = newPanel
         return newPanel
+    }
+
+    private func schedulePanelResize() {
+        guard !pendingResizeScheduled else { return }
+        pendingResizeScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingResizeScheduled = false
+            self.adjustPanelSize()
+        }
     }
 
     private func adjustPanelSize() {
@@ -122,14 +156,8 @@ final class PanelController {
         let newY = topEdge - newHeight
         let newFrame = NSRect(x: oldFrame.origin.x, y: newY, width: panelWidth, height: newHeight)
 
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().setFrame(newFrame, display: true)
-        } completionHandler: { [weak panel] in
-            Task { @MainActor in
-                panel?.invalidateShadow()
-            }
-        }
+        // Resize instantaneously without animating Liquid Glass across intermediate frames.
+        panel.setFrame(newFrame, display: true)
+        panel.invalidateShadow()
     }
 }
